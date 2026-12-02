@@ -10,6 +10,7 @@ import pytest
 from s1.__main__ import (
     ConfigError,
     S1Config,
+    UtcFormatter,
     build_bus,
     build_runtime,
     create_clients,
@@ -21,7 +22,6 @@ from s1.runtime import Topics
 from tests.factories import raw_track, tracks_message
 
 DATA_DIR = Path(__file__).parent.parent / "data"
-
 
 def _env(**overrides):
     env = {
@@ -139,6 +139,9 @@ def test_real_confluent_kafka_clients_accept_the_generated_configuration():
     assert producer.flush(0) == 0
 
 def test_bus_validates_outputs_with_the_official_validator():
+    """Em produção, o barramento sempre sai com o ods-validator: uma saída
+    fora do contrato não chega ao produtor."""
+
     class Producer:
         produced = []
 
@@ -150,3 +153,20 @@ def test_bus_validates_outputs_with_the_official_validator():
     bus.publish({"schema": "ods.s1.position", "source_id": "cam_frontal"})  # sem producer, payload...
 
     assert Producer.produced == [] and bus.rejected == 1
+
+
+def test_log_lines_carry_the_time_in_utc():
+    import logging
+
+    record = logging.LogRecord("s1", logging.INFO, __file__, 1, "teste", None, None)
+    record.created = 1796220191.25  # 2026-12-02T14:03:11.250Z
+    line = UtcFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s").format(record)
+    assert line == "2026-12-02T14:03:11.250Z INFO s1: teste"
+
+
+def test_summary_interval_comes_from_the_environment():
+    assert S1Config.from_env(_env()).stats_interval_s == 60
+    assert S1Config.from_env(_env(S1_STATS_INTERVAL_S="0")).stats_interval_s == 0
+    for invalid in ("dez", "-5"):
+        with pytest.raises(ConfigError):
+            S1Config.from_env(_env(S1_STATS_INTERVAL_S=invalid))

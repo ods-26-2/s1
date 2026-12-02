@@ -11,8 +11,8 @@ import pytest
 from s1.domain import S1Service
 from s1.ingestion import ArtifactRegistry, load_json, load_messages, parse_zones
 from s1.output import S1Publisher
-from s1.runtime import KafkaBus, S1Runtime, Topics, encode_message
-from tests.factories import artifact, calibration_message, raw_track, session_message, square, tracks_message
+from s1.runtime import BusStats, KafkaBus, S1Runtime, Topics, encode_message
+from tests.factories import at, artifact, calibration_message, raw_track, session_message, square, tracks_message
 
 DATA_DIR = Path(__file__).parent.parent / "data"
 NEW_SESSION = "22222222-2222-4222-8222-222222222222"
@@ -136,6 +136,9 @@ def test_zones_announced_before_any_frame_apply_right_away(tmp_path):
     assert out[0]["payload"]["positions"][0]["zone_ids"] == ["z2"]
 
 def test_new_camera_mid_session_does_not_apply_scheduled_zones():
+    """Uma câmera que aparece pela primeira vez não é troca de sessão: o
+    ZONES agendado espera, e a câmera que já rodava não é reiniciada."""
+
     def zones(version):
         return artifact(square("z", 0, 0, 100, 100, 0, 0), coordinates="METERS", space_id="patio-1",
                         source_ids=("cam0", "cam1"), version=version)
@@ -217,14 +220,15 @@ class FakeProducer:
         self.flushed = True
         return 0
 
-def _bus(records=(), topics=Topics(), producer=None, runtime=None, validator=None):
+def _bus(records=(), topics=Topics(), producer=None, runtime=None, validator=None, **bus_options):
     runtime = runtime or S1Runtime(
         S1Service(artifact(square("z", 0, 0, 100, 100, 0, 0), version="zones-t-1")),
         S1Publisher(),
         zones_artifact_id="zones-t",
     )
     consumer, producer = FakeConsumer(records), producer or FakeProducer()
-    return KafkaBus(runtime, consumer, producer, topics, poll_timeout_s=0, validator=validator), consumer, producer
+    bus = KafkaBus(runtime, consumer, producer, topics, poll_timeout_s=0, validator=validator, **bus_options)
+    return bus, consumer, producer
 
 def _record(message, **kwargs):
     return FakeRecord(encode_message(message), **kwargs)
@@ -308,7 +312,6 @@ def test_run_processes_until_stopped_then_flushes_and_closes():
     assert len(producer.produced) == 3
     assert producer.flushed and consumer.closed
 
-
 def test_duplicate_delivery_from_the_broker_is_published_once():
     message = tracks_message(0, [])
     bus, _, producer = _bus([_record(message), _record(message)])
@@ -362,3 +365,80 @@ def test_official_validator_accepts_every_s1_output():
     schemas = {json.loads(value)["schema"] for _, _, value in producer.produced}
     assert schemas == {"ods.s1.position", "ods.s1.zone_transition", "ods.s1.zone_occupancy"}
     assert bus.rejected == 0
+
+# --------------------------------------------------------------------------
+# Log para o teste das aplicações: eventos com message_id e resumo periódico
+# --------------------------------------------------------------------------
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_transition_and_occupancy_are_logged_with_ids_and_latency(caplog):
+    frame = tracks_message(0, [raw_track("t-1", 50, 50)], message_id="11111111-1111-4111-8111-111111111111")
+    # O S1 publica 40 ms depois da captura do quadro.
+    bus, _, _ = _bus([_record(frame)], now=lambda: at(40))
+    with caplog.at_level(logging.INFO, logger="s1.runtime"):
+        bus.poll_once()
+
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("publicada")]
+    assert len(lines) == 2  # transição e ocupação; a posição (todo quadro) não vira linha
+    transition, occupancy = lines
+    assert "ods.s1.zone_transition" in transition and "ENTER track=t-1" in transition
+    assert "correlation_id=11111111-1111-4111-8111-111111111111" in transition
+    assert "message_id=" in transition and "zona=z" in transition and "latencia_ms=40" in transition
+    assert "ods.s1.zone_occupancy" in occupancy and "count=1" in occupancy
+
+
+def test_inputs_that_are_not_frames_are_logged_once(caplog):
+    bus, _, _ = _bus([_record(session_message("22222222-2222-4222-8222-222222222222", message_id="s-1"))])
+    with caplog.at_level(logging.INFO, logger="s1.runtime"):
+        bus.poll_once()
+    assert "recebida ods.session.started message_id=s-1 source_id=cam0" in caplog.text
+
+
+def test_periodic_summary_reports_fps_outputs_and_latency(caplog):
+    clock = FakeClock()
+    frames = [tracks_message(i, [raw_track("t-1", 50, 50)]) for i in range(30)]
+    other_camera = tracks_message(0, [], source="cam_de_outra_aplicacao")
+    bus, _, _ = _bus(
+        [_record(m) for m in frames + [other_camera]],
+        stats=BusStats(interval_s=60, clock=clock),
+        now=lambda: at(3000 + 20),  # 20 ms depois do último quadro
+    )
+    for _ in range(31):
+        bus.poll_once()
+    clock.now = 60.0
+    with caplog.at_level(logging.INFO, logger="s1.runtime"):
+        bus.poll_once()
+
+    summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("resumo")]
+    assert "recebidas=31, sem saída=1" in summary[0]
+    camera = next(line for line in summary if "câmera cam0" in line)
+    assert "(zones-t-1): 30 quadros (0.5/s)" in camera
+    assert "position=30" in camera and "zone_transition=1" in camera and "zone_occupancy=1" in camera
+    assert "pior=" in camera
+    # A janela recomeça do zero depois do resumo.
+    assert bus.stats.received == 0 and not bus.stats.cameras
+
+def test_summary_can_be_disabled(caplog):
+    clock = FakeClock()
+    bus, _, _ = _bus([_record(tracks_message(0, []))], stats=BusStats(interval_s=0, clock=clock))
+    bus.poll_once()
+    clock.now = 1000.0
+    with caplog.at_level(logging.INFO, logger="s1.runtime"):
+        bus.poll_once()
+    assert "resumo" not in caplog.text
+
+
+def test_delivery_failure_log_names_the_message(caplog):
+    bus, _, _ = _bus([_record(tracks_message(0, []))], producer=FakeProducer(fail_delivery=True))
+    with caplog.at_level(logging.ERROR):
+        bus.poll_once()
+    assert "falha ao publicar em ods.s1.position message_id=" in caplog.text
+    assert bus.stats.delivery_failures == 1

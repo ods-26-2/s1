@@ -27,6 +27,10 @@ ods.artifact.published ┘   (JSON,      (versão, deduplica,   (domain.py)
 | `ods.session.started` | P4, P5, P6 | reiniciar o estado das câmeras da nova sessão |
 | `ods.artifact.published` | dono do artefato | recarregar o ZONES da build quando sai uma versão nova |
 
+A arquitetura também permite ao S1 assinar `ods.i1.detections` e
+`ods.p6.replay.state`, mas nenhuma saída do S1 depende deles; o runtime os
+ignora.
+
 Consumidores das saídas (lista fechada da 6c): `ods.s1.position` e
 `ods.s1.zone_transition` → S2, S5, A3, A4, A5, A8; `ods.s1.zone_occupancy` →
 S2, S5, A3, A8. O S2 e o S5 consomem as três mensagens. O A8 mudou de escopo
@@ -48,10 +52,15 @@ data/
   zones_exemplo_a8.json # ZONES de exemplo da especificação (A8, METERS)
   entrada_demo.json     # mensagens de entrada da demonstração, na ordem de chegada
   i3_calibration.json   # ods.i3.calibration de exemplo (opcional na demonstração)
+nuvem/
+  subir.sh              # sobe o S1 na VM da nuvem com um comando (um contêiner por aplicação)
+  status.sh             # situação, ZONES, últimas linhas do log, CPU e memória de cada S1
+  medir.sh, medir_s1.py # mede as saídas no barramento: latência, quadros/s, perdas (só lê)
+  apps-s1.exemplo.txt   # exemplo da lista "aplicação versão-do-ZONES"
 simulate.py             # faz o papel das outras equipes, sem Kafka ou num Kafka local
 Dockerfile              # container do S1 (P3)
 docker-compose.yml      # Kafka local + S1, para testar sem o broker da turma
-tests/                  # um arquivo de teste por módulo de s1/ (+ factories.py)
+tests/                  # um arquivo de teste por módulo de s1/ e um para nuvem/ (+ factories.py)
 ```
 
 ## Como o S1 funciona
@@ -142,6 +151,8 @@ envelope.
                "track_ids": [] } }
 ```
 
+(Exemplos com o envelope abreviado, como na especificação.)
+
 ## Contratos (JSON Schema)
 
 `contracts/` tem o JSON Schema (draft 2020-12) de cada mensagem que o S1
@@ -208,7 +219,8 @@ consumidores leriam como se fossem reais.
 
 ### Em produção: `python -m s1`
 
-Toda a configuração vem de variáveis de ambiente.
+Toda a configuração vem de variáveis de ambiente — nenhum endereço fica no
+código, porque o broker muda de lugar (já mudou da nuvem para a Jetson).
 
 | Variável | Obrigatória | Para quê |
 |---|---|---|
@@ -224,36 +236,52 @@ Toda a configuração vem de variáveis de ambiente.
 | `S1_TOPIC_<NOME>` | não | troca o nome de um tópico: `I2_TRACKS`, `I3_CALIBRATION`, `SESSION_STARTED`, `ARTIFACT_PUBLISHED`, `POSITION`, `ZONE_TRANSITION`, `ZONE_OCCUPANCY`. Padrão: o nome do schema, como na especificação — confirmado pelo TRA-1 |
 | `S1_TIME_FIELD` | não | `captured_at` (padrão, confirmado pelo TRA-1) ou `occurred_at` |
 | `S1_LOG_LEVEL` | não | `INFO` (padrão), `DEBUG`, `WARNING` |
+| `S1_STATS_INTERVAL_S` | não | segundos entre os resumos no log (padrão 60; `0` desliga) |
 
 Num S1 por aplicação (A3, A4, A5...), cada instância tem o seu ZONES e, por
 isso, o seu grupo de consumo: duas instâncias no mesmo grupo dividiriam as
 mensagens entre si. O ZONES de uma build real pode ser montado por volume
 (`-v ./zones.json:/zones/zones.json:ro -e S1_ZONES_FILE=/zones/zones.json`).
 
-### No broker da Jetson (rede do DCOMP)
+### Na nuvem (homologação): um comando
 
-O broker da turma está na Jetson, em **`172.18.4.56:9092`**, acessível só de
-dentro da rede do DCOMP e sem autenticação — basta `S1_KAFKA_BOOTSTRAP_SERVERS`.
-
-**1. Conferir se o broker responde:**
-
-```bash
-nc -vz 172.18.4.56 9092                       # Linux ou Mac: "succeeded" / "open"
-Test-NetConnection 172.18.4.56 -Port 9092     # Windows (PowerShell): TcpTestSucceeded : True
-```
-
-**2. Rodar o S1** — de preferência em container, que já traz o Python e as
-bibliotecas certas (a imagem pode ser construída na própria Jetson: a imagem base e as
-bibliotecas têm versão para o processador ARM dela):
+Na arquitetura 6d, o S1 roda na nuvem e usa o Kafka da nuvem
+(`34.66.235.91:9093`). Numa VM com Docker (no Google Cloud, a imagem
+Container-Optimized OS já traz o Docker), com o repositório clonado em `~/s1`:
 
 ```bash
-docker build -t ods-s1 .
-docker run -d --name s1-a3 --restart unless-stopped \
-  -e S1_KAFKA_BOOTSTRAP_SERVERS=172.18.4.56:9092 \
-  -e S1_ZONES_FILE=/app/data/zones_a3.json -e S1_ZONES_VERSION=zones-a3-1 \
-  ods-s1
-docker logs -f s1-a3     # deve aparecer "S1 assinando ods.i2.tracks, ..."
+cd ~/s1 && bash nuvem/subir.sh
 ```
+
+Esse comando constrói a imagem `ods-s1` e sobe um contêiner por aplicação
+(`s1-a3`, `s1-a4`, ...), cada um com o seu ZONES e o seu grupo de consumo
+(`S1-zonas-<app>`), com reinício automático (`--restart unless-stopped`). Na
+primeira vez, ele cria os arquivos da VM, que ficam **fora do repositório**
+para o `git pull` não mexer neles:
+
+| Arquivo na VM | Para quê |
+|---|---|
+| `~/zonas/zones_<app>.json` | O ZONES que cada aplicação entrega, com os bytes exatos (confira o SHA-256) |
+| `~/apps-s1.txt` | Uma linha por aplicação: `<app> <versão do ZONES>` (começa com `nuvem/apps-s1.exemplo.txt`) |
+| `~/kafka.env` | Credenciais do Kafka, se o TRA-1 passar a exigir (`S1_KAFKA_*`); hoje fica vazio |
+
+No dia a dia:
+
+```bash
+bash nuvem/subir.sh a3 zones-a3-4     # instalou um ZONES novo do A3: recria só o s1-a3 e anota a versão
+bash nuvem/status.sh                  # cada S1: estado, ZONES em uso, últimas linhas do log, CPU e memória
+bash nuvem/medir.sh --versao zones-a3-   # mede as saídas no barramento por 120 s (só lê)
+cd ~/s1 && git pull && bash nuvem/subir.sh   # versão nova do S1: reconstrói e recria todos
+```
+
+Para deixar uma aplicação **em espera** (conectada, sem publicar), use no
+`source_ids` do ZONES uma câmera que não existe e rode o `subir.sh` dela. Não
+use `docker stop`: ao voltar, o S1 publicaria de uma vez tudo o que chegou
+enquanto estava parado.
+
+Variáveis opcionais do `subir.sh`: `S1_BROKER` (padrão `34.66.235.91:9093`),
+`S1_HOME` (onde ficam os arquivos da VM, padrão a pasta pessoal),
+`S1_STATS_INTERVAL_S` e `DOCKER` (padrão `sudo docker`).
 
 **Cuidados:**
 
@@ -295,6 +323,35 @@ Mensagem reprovada é registrada no log (`WARNING`) e descartada; o serviço
 continua. Mensagens de outros schemas (ex.: o formato antigo
 `ods.visao.*`) são ignoradas.
 
+**Log.** Sai na saída padrão do contêiner (`docker logs s1-a3`), com o
+horário em UTC no início de cada linha (`2026-12-02T14:03:11.250Z`). Registra:
+
+- a partida: o ZONES carregado e as câmeras, o broker e o grupo;
+- cada entrada que não é quadro (calibração, sessão, anúncio de artefato), com
+  o `message_id`;
+- cada **transição e cada mudança de ocupação publicadas**, com o
+  `message_id`, o `correlation_id` (o `message_id` do quadro do I2 que a
+  gerou), a câmera, a sessão, a versão do ZONES, a zona e a latência;
+- cada mensagem descartada ou recusada pelo validador, com o `message_id` e o
+  motivo, e cada falha de entrega;
+- **a cada minuto, um resumo**: mensagens recebidas e sem saída e, por câmera,
+  quadros processados por segundo, mensagens publicadas de cada tipo e a
+  latência média e a pior (do `captured_at` do quadro até a publicação).
+
+As posições (uma por quadro) não viram linha: entram só no resumo.
+
+**Medir no teste das aplicações.** O `bash nuvem/medir.sh` lê as três saídas
+no barramento e mostra, por versão do ZONES e câmera: mensagens de cada tipo,
+quadros processados por segundo, latência (`published_at` − `captured_at`:
+média, p95 e pior), entradas e saídas por zona, a maior ocupação vista,
+lacunas em `sequence` (o S1 numera as três saídas juntas, por sessão),
+mensagens repetidas e recusadas pelo `ods-validator`, e uma mensagem real
+para a prova de validação. A latência que vale é a da posição: na transição,
+o `captured_at` é o instante do cruzamento, então ela inclui a histerese.
+Com `--guardadas`, lê o que ainda está no broker em vez de esperar ao vivo
+(o broker apaga as mensagens depois do prazo de retenção). CPU e memória
+aparecem no `bash nuvem/status.sh`.
+
 **Idempotência.** O S1 descarta mensagens com `message_id` já visto (guarda os
 últimos 10 000), então uma entrega repetida pelo broker não publica nada de
 novo. Quadros repetidos ou fora de ordem (`frame_index` não crescente) também
@@ -317,28 +374,3 @@ para os consumidores deduplicarem do lado deles.
   voltar, o S1 continua lendo de onde o grupo parou, mas começa sem ninguém
   nas zonas: quem estava dentro ganha uma nova entrada (depois da histerese),
   e o `dwell_s` da saída passa a contar a partir dela.
-
-## Em aberto (para confirmar com as outras equipes)
-
-- **`LOST` do I2 (INV-1) — o mais importante:** hoje o I2 não publica o
-  rastro uma última vez com `state = LOST` (ofereceu publicar). Sem isso, um
-  objeto que sai de cena fica contado para sempre na zona e o `EXIT` nunca
-  sai; o S1 não consegue resolver isso sozinho.
-- **Formato real do I2 (INV-1):** no relatório de integração do TRA-2, a saída
-  do I2 ainda usa `ods.visao.identidade_atribuida`, e não `ods.i2.tracks`.
-  Até isso mudar, o S1 conectado ao broker não recebe nenhum rastro.
-- **Quadros vazios (INV-1):** o I2 só publica quando há rastro; a
-  especificação pede uma mensagem por quadro, mesmo com `tracks` vazio. Sem
-  isso, o S1 não publica a posição dos quadros vazios.
-- **Nomes de câmera e calibração (INV-1 e aplicações):** dependem das
-  câmeras na Jetson. O `zones_a3.json` usa `cam_frontal`, provisório; sem
-  calibração do I3, um ZONES em `METERS` (como o do A4) não encontra zonas.
-- **Tópicos no broker (TRA-1):** quem cria os tópicos na Jetson, e com
-  quantas partições.
-- **Áreas do A5 (VER-3):** declarar `classes: ["pessoa"]` em cada área (o
-  modelo também detecta capacete e colete) e, em `PIXELS`, um ZONES e uma
-  instância do S1 por câmera.
-- **Registro do B5 (MOD-1):** como uma `uri registry://<dono>/<tipo>/<versão>`
-  é resolvida. Até lá, o ZONES vem por caminho na build, com hash.
-- **A8 (VER-5 e Álvaro):** revisão da 6c para o A8 deixar de consumir o S1 e
-  de publicar ZONES. O código do S1 não muda nos dois casos.

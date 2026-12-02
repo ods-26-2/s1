@@ -22,6 +22,10 @@ build fixa a sua versão do ZONES.
 | `S1_TOPIC_<NOME>` | não | nome de tópico, se o TRA-1 não usar o nome do schema (ver `Topics`) |
 | `S1_TIME_FIELD` | não | `captured_at` (especificação, padrão) ou `occurred_at` (guia do Kafka) |
 | `S1_LOG_LEVEL` | não | `INFO` (padrão), `DEBUG`, `WARNING`... |
+| `S1_STATS_INTERVAL_S` | não | segundos entre os resumos no log (padrão 60; `0` desliga) |
+
+O log sai na saída padrão do contêiner, com o horário em UTC
+(`2026-12-02T14:03:11.250Z`) em cada linha.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ import signal
 import sys
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Tuple
 
@@ -48,7 +53,7 @@ from .ingestion import (
     parse_zones,
 )
 from .output import S1Publisher
-from .runtime import KafkaBus, S1Runtime, Topics
+from .runtime import BusStats, KafkaBus, S1Runtime, Topics
 
 logger = logging.getLogger("s1")
 
@@ -74,10 +79,8 @@ CONSUMER_ONLY_KEYS = {
     "isolation.level",
 }
 
-
 class ConfigError(ValueError):
     """Configuração ausente ou inválida."""
-
 
 @dataclass(frozen=True)
 class S1Config:
@@ -91,6 +94,7 @@ class S1Config:
     topics: Topics = field(default_factory=Topics)
     time_field: str = "captured_at"
     log_level: str = "INFO"
+    stats_interval_s: float = 60.0
 
     @property
     def consumer_config(self) -> Dict[str, str]:
@@ -131,6 +135,13 @@ class S1Config:
         kafka.setdefault("auto.offset.reset", "latest")
         kafka.setdefault("client.id", kafka["group.id"])
 
+        try:
+            stats_interval_s = float(get("S1_STATS_INTERVAL_S") or 60)
+        except ValueError:
+            raise ConfigError("S1_STATS_INTERVAL_S deve ser um número de segundos") from None
+        if stats_interval_s < 0:
+            raise ConfigError("S1_STATS_INTERVAL_S não pode ser negativo")
+
         time_field = get("S1_TIME_FIELD") or "captured_at"
         if time_field not in TIME_FIELDS:
             raise ConfigError(f"S1_TIME_FIELD deve ser um de {TIME_FIELDS}, recebido {time_field!r}")
@@ -146,15 +157,14 @@ class S1Config:
             topics=Topics.from_env(env),
             time_field=time_field,
             log_level=(get("S1_LOG_LEVEL") or "INFO").upper(),
+            stats_interval_s=stats_interval_s,
         )
-
 
 def kafka_key(env_suffix: str) -> str:
     """`SECURITY_PROTOCOL` → `security.protocol`. As poucas chaves do
     librdkafka com sublinhado usam dois: `LOG__LEVEL` → `log_level`."""
 
     return ".".join(part.replace("\0", "_") for part in env_suffix.lower().replace("__", "\0").split("_"))
-
 
 # --------------------------------------------------------------------------
 # Montagem na partida
@@ -165,7 +175,6 @@ def load_pinned_zones(config: S1Config) -> ZonesArtifact:
     if config.zones_sha256 and hashlib.sha256(data).hexdigest() != config.zones_sha256.lower():
         raise ContractError(f"hash_sha256 de {config.zones_file} não confere com S1_ZONES_SHA256")
     return parse_zones(json.loads(data), config.zones_version)
-
 
 def build_runtime(config: S1Config) -> S1Runtime:
     zones = load_pinned_zones(config)
@@ -188,7 +197,6 @@ def build_runtime(config: S1Config) -> S1Runtime:
         registry=registry,
     )
 
-
 def create_clients(config: S1Config) -> Tuple[object, object]:
     """Consumidor e produtor reais. A importação fica aqui dentro para o
     resto do S1 (simulador, testes) funcionar sem a biblioteca."""
@@ -196,7 +204,6 @@ def create_clients(config: S1Config) -> Tuple[object, object]:
     from confluent_kafka import Consumer, Producer
 
     return Consumer(config.consumer_config), Producer(config.producer_config)
-
 
 def create_validator():
     """Validador oficial dos contratos da Especificação 1.0 (ods-validator,
@@ -212,7 +219,6 @@ def create_validator():
     )
     return validator
 
-
 def build_bus(
     config: S1Config,
     runtime: S1Runtime,
@@ -220,22 +226,42 @@ def build_bus(
     validator=None,
 ) -> KafkaBus:
     consumer, producer = clients or create_clients(config)
-    return KafkaBus(runtime, consumer, producer, config.topics, validator=validator or create_validator())
-
+    return KafkaBus(
+        runtime,
+        consumer,
+        producer,
+        config.topics,
+        validator=validator or create_validator(),
+        stats=BusStats(config.stats_interval_s),
+    )
 
 # --------------------------------------------------------------------------
 # Serviço
 # --------------------------------------------------------------------------
 
+class UtcFormatter(logging.Formatter):
+    """Horário de cada linha em UTC, no formato da Especificação:
+    `2026-12-02T14:03:11.250Z`."""
+
+    def formatTime(self, record, datefmt=None):
+        moment = datetime.fromtimestamp(record.created, timezone.utc)
+        return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+def configure_logging(level: str = "INFO") -> None:
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(UtcFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logging.basicConfig(level=level, handlers=[handler], force=True)
+
+
 def main() -> int:
     try:
         config = S1Config.from_env()
     except ConfigError as error:
-        logging.basicConfig(level=logging.INFO)
+        configure_logging()
         logger.error("configuração inválida: %s", error)
         return 2
 
-    logging.basicConfig(level=config.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging(config.log_level)
     try:
         runtime = build_runtime(config)
     except (OSError, ValueError) as error:

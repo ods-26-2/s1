@@ -9,6 +9,14 @@
   partição e chegam em ordem. Antes de publicar, cada saída passa pelo
   validador dos contratos (`ods-validator`, da TRA-1); uma saída recusada
   não vai para o barramento e fica registrada no log.
+- `BusStats`: contadores do laço, resumidos no log a cada minuto (quadros
+  por segundo, mensagens publicadas, latência), para medir o S1 no teste.
+
+O log (saída padrão do contêiner) registra, com o message_id: cada mensagem
+descartada e o motivo, cada entrada que não é quadro (calibração, sessão,
+anúncio de artefato), cada transição e cada mudança de ocupação publicadas
+(com o correlation_id e a latência), as falhas de entrega e o resumo
+periódico. As posições (uma por quadro) entram só no resumo.
 
 Assinaturas do S1 (arquitetura 6c): ods.i2.tracks, ods.i3.calibration,
 ods.session.started e ods.artifact.published. A arquitetura também permite
@@ -22,8 +30,10 @@ from __future__ import annotations
 
 import json
 import logging
-from collections import OrderedDict
+import time
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, fields
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Mapping, Optional
 
 from .domain import S1Service
@@ -34,6 +44,7 @@ from .ingestion import (
     SESSION_STARTED,
     ArtifactRegistry,
     ContractError,
+    captured_at,
     decode_message,
     parse_artifact_published,
     parse_calibration,
@@ -143,7 +154,80 @@ class Topics:
 
 def encode_message(message: Dict) -> bytes:
     """JSON compacto: payloads pequenos (guia do Kafka)."""
+
     return json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+class BusStats:
+    """Contadores do laço do Kafka, resumidos no log a cada `interval_s`
+    segundos (0 desliga o resumo). Por câmera: quadros processados (os que
+    geraram saída, isto é, das câmeras do ZONES), mensagens publicadas por
+    tipo e a latência de cada publicação — do `captured_at` do quadro do I2
+    até o instante em que o S1 publicou."""
+
+    def __init__(self, interval_s: float = 60.0, clock: Callable[[], float] = time.monotonic):
+        self.interval_s = interval_s
+        self._clock = clock
+        self._window_start = clock()
+        self._reset()
+
+    def _reset(self) -> None:
+        self.received = 0
+        self.without_output = 0
+        self.rejected = 0
+        self.delivery_failures = 0
+        self.cameras: Dict[str, Dict] = defaultdict(
+            lambda: {"frames": 0, "published": defaultdict(int), "latency_ms": [], "versions": set()}
+        )
+
+    def frame(self, source_id: str) -> None:
+        self.cameras[source_id]["frames"] += 1
+
+    def published(self, message: Dict, latency_ms: Optional[float]) -> None:
+        camera = self.cameras[message.get("source_id", "?")]
+        camera["published"][message["schema"].rsplit(".", 1)[-1]] += 1
+        camera["versions"].add(message.get("artifact_version"))
+        if latency_ms is not None:
+            camera["latency_ms"].append(latency_ms)
+
+    def maybe_report(self) -> None:
+        if self.interval_s <= 0:
+            return
+        now = self._clock()
+        elapsed = now - self._window_start
+        if elapsed < self.interval_s:
+            return
+        logger.info(
+            "resumo %.0f s: recebidas=%d, sem saída=%d (outras câmeras, repetidas ou descartadas), "
+            "recusadas pelo validador=%d, falhas de entrega=%d",
+            elapsed,
+            self.received,
+            self.without_output,
+            self.rejected,
+            self.delivery_failures,
+        )
+        for source_id, camera in sorted(self.cameras.items()):
+            latencies = camera["latency_ms"]
+            latency = (
+                f"latência média={sum(latencies) / len(latencies):.0f} ms, pior={max(latencies):.0f} ms"
+                if latencies
+                else "latência sem medida"
+            )
+            published = " ".join(f"{name}={total}" for name, total in sorted(camera["published"].items()))
+            logger.info(
+                "resumo %.0f s câmera %s (%s): %d quadros (%.1f/s), publicadas %s, %s",
+                elapsed,
+                source_id,
+                ", ".join(sorted(str(v) for v in camera["versions"])) or "-",
+                camera["frames"],
+                camera["frames"] / elapsed,
+                published or "nenhuma",
+                latency,
+            )
+        self._window_start = now
+        self._reset()
 
 class KafkaBus:
     def __init__(
@@ -154,10 +238,13 @@ class KafkaBus:
         topics: Topics,
         poll_timeout_s: float = 1.0,
         validator=None,
+        stats: Optional[BusStats] = None,
+        now: Callable[[], datetime] = _utc_now,
     ):
         """`validator`: objeto com `validate(message)` que lança ValueError
         (o `ContractError` do ods-validator) se a mensagem estiver fora do
-        contrato. Sem ele, publica sem validar (só nos testes)."""
+        contrato. Sem ele, publica sem validar (só nos testes). `stats`:
+        contadores do resumo periódico no log (padrão: a cada 60 s)."""
 
         self._runtime = runtime
         self._consumer = consumer
@@ -165,6 +252,8 @@ class KafkaBus:
         self._topics = topics
         self._poll_timeout_s = poll_timeout_s
         self._validator = validator
+        self._now = now
+        self.stats = stats if stats is not None else BusStats()
         self.delivery_failures = 0
         self.rejected = 0
 
@@ -178,6 +267,7 @@ class KafkaBus:
 
         record = self._consumer.poll(self._poll_timeout_s)
         self._producer.poll(0)  # atende os avisos de entrega pendentes
+        self.stats.maybe_report()
         if record is None:
             return 0
         error = record.error()
@@ -187,22 +277,43 @@ class KafkaBus:
             logger.warning("erro do Kafka em %s: %s", record.topic(), error)
             return 0
 
+        self.stats.received += 1
         try:
             message = decode_message(record.value())
         except ContractError as problem:
+            self.stats.without_output += 1
             logger.warning("mensagem descartada em %s (offset %s): %s", record.topic(), record.offset(), problem)
             return 0
+        schema = message.get("schema")
+        if schema != I2_TRACKS:
+            # Entradas raras (calibração, sessão, anúncio de artefato): uma linha cada.
+            logger.info(
+                "recebida %s message_id=%s source_id=%s", schema, message.get("message_id"), message.get("source_id")
+            )
         try:
             outputs = self._runtime.handle(message)
         except Exception:  # um defeito numa mensagem não derruba o serviço
-            logger.exception("falha inesperada ao processar %s (%s)", message.get("message_id"), message.get("schema"))
+            self.stats.without_output += 1
+            logger.exception("falha inesperada ao processar %s (%s)", message.get("message_id"), schema)
             return 0
 
+        if not outputs:
+            self.stats.without_output += 1
+            return 0
+        if schema == I2_TRACKS:
+            self.stats.frame(str(message.get("source_id")))
+        try:
+            origin = captured_at(message, str(schema))
+        except ContractError:
+            origin = None
         for output in outputs:
-            self.publish(output)
+            self.publish(output, origin)
         return len(outputs)
 
-    def publish(self, message: Dict) -> None:
+    def publish(self, message: Dict, origin: Optional[datetime] = None) -> None:
+        """Valida e publica uma saída. `origin`: o `captured_at` da entrada
+        que gerou a saída (o quadro do I2), para medir a latência do S1."""
+
         if self._validator is not None:
             # Valida pelo campo `schema`, não pelo nome do tópico: o tópico
             # pode ter sido renomeado por S1_TOPIC_*.
@@ -210,6 +321,7 @@ class KafkaBus:
                 self._validator.validate(message)
             except ValueError as problem:
                 self.rejected += 1
+                self.stats.rejected += 1
                 details = "; ".join(getattr(problem, "errors", None) or [str(problem)])
                 logger.error(
                     "saída fora do contrato, NÃO publicada (%s, %s): %s",
@@ -227,6 +339,33 @@ class KafkaBus:
             # Fila local do produtor cheia: espera as entregas pendentes e tenta de novo.
             self._producer.poll(1.0)
             self._producer.produce(topic, key=key, value=value, on_delivery=self._on_delivery)
+
+        latency_ms = (self._now() - origin).total_seconds() * 1000 if origin is not None else None
+        self.stats.published(message, latency_ms)
+        if message["schema"] != POSITION:
+            self._log_event(message, latency_ms)
+
+    @staticmethod
+    def _log_event(message: Dict, latency_ms: Optional[float]) -> None:
+        payload = message["payload"]
+        if message["schema"] == ZONE_TRANSITION:
+            what = f"{payload['transition']} track={payload['track_id']} classe={payload['class']}"
+            if "dwell_s" in payload:
+                what += f" dwell_s={payload['dwell_s']}"
+        else:
+            what = f"count={payload['count']}"
+        logger.info(
+            "publicada %s message_id=%s correlation_id=%s source_id=%s session_id=%s versao=%s zona=%s %s latencia_ms=%s",
+            message["schema"],
+            message["message_id"],
+            message.get("correlation_id"),
+            message["source_id"],
+            message["session_id"],
+            message["artifact_version"],
+            payload["zone_id"],
+            what,
+            f"{latency_ms:.0f}" if latency_ms is not None else "-",
+        )
 
     def run(self, should_stop: Callable[[], bool]) -> None:
         self.start()
@@ -246,4 +385,12 @@ class KafkaBus:
     def _on_delivery(self, error, record) -> None:
         if error is not None:
             self.delivery_failures += 1
-            logger.error("falha ao publicar em %s: %s", record.topic() if record else "?", error)
+            self.stats.delivery_failures += 1
+            message_id = None
+            try:
+                message_id = json.loads(record.value()).get("message_id") if record else None
+            except (TypeError, ValueError, AttributeError):
+                pass
+            logger.error(
+                "falha ao publicar em %s message_id=%s: %s", record.topic() if record else "?", message_id, error
+            )

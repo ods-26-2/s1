@@ -1,0 +1,4 @@
+# Uma linha por aplicação: "<app> <versão do ZONES>". O ZONES de cada uma fica
+# em ~/zonas/zones_<app>.json. Linhas com # são ignoradas.
+# O nuvem/subir.sh copia este exemplo para ~/apps-s1.txt na primeira vez.
+a3 zones-a3-1

@@ -44,6 +44,7 @@ from .ingestion import (
     SESSION_STARTED,
     ArtifactRegistry,
     ContractError,
+    ZonesState,
     captured_at,
     decode_message,
     parse_artifact_published,
@@ -56,6 +57,7 @@ from .output import POSITION, ZONE_OCCUPANCY, ZONE_TRANSITION, S1Publisher
 
 logger = logging.getLogger(__name__)
 
+
 class S1Runtime:
     def __init__(
         self,
@@ -64,10 +66,12 @@ class S1Runtime:
         zones_artifact_id: str,
         registry: Optional[ArtifactRegistry] = None,
         dedup_capacity: int = 10_000,
+        state: Optional[ZonesState] = None,
     ):
         self._service = service
         self._publisher = publisher
         self._zones_artifact_id = zones_artifact_id
+        self._state = state
         self._registry = registry
         self._seen: "OrderedDict[str, None]" = OrderedDict()
         self._dedup_capacity = dedup_capacity
@@ -107,19 +111,46 @@ class S1Runtime:
             descriptor = parse_artifact_published(message)
             # CALIBRATION também chega com o conteúdo em ods.i3.calibration.
             if descriptor.kind == "ZONES" and descriptor.artifact_id == self._zones_artifact_id:
-                if self._registry is None:
-                    raise ContractError("ZONES anunciado, mas o S1 está sem registro de artefatos")
-                content = self._registry.load(descriptor)
-                self._service.schedule_zones(parse_zones(content, descriptor.artifact_version))
+                self._load_announced_zones(descriptor)
             return []
 
         return []
+
+    def _load_announced_zones(self, descriptor) -> None:
+        """Baixa, confere e agenda a versão anunciada. Se algo falhar, as
+        zonas em uso continuam valendo e o motivo fica no log."""
+
+        version = descriptor.artifact_version
+        if self._registry is None:
+            logger.error("ZONES %s anunciado, mas o S1 está sem registro de artefatos: mantidas as zonas atuais", version)
+            return
+        try:
+            data = self._registry.load_bytes(descriptor)
+            zones = parse_zones(json.loads(data), version)
+        except (ValueError, OSError) as error:
+            logger.error("ZONES %s não aplicado (%s): mantidas as zonas atuais", version, error)
+            return
+        self._service.schedule_zones(zones)
+        if self._state is not None:
+            try:
+                self._state.save(version, data)
+            except OSError as error:
+                logger.warning("ZONES %s aplicado, mas não foi salvo para reinícios: %s", version, error)
+        logger.info(
+            "ZONES %s baixado de %s e conferido (%d zona(s), câmeras %s): vale a partir da próxima sessão",
+            version,
+            descriptor.uri,
+            len(zones.zones),
+            ", ".join(zones.source_ids),
+        )
+
 
 # --------------------------------------------------------------------------
 # Kafka
 # --------------------------------------------------------------------------
 
 TOPIC_PREFIX = "S1_TOPIC_"
+
 
 @dataclass(frozen=True)
 class Topics:
@@ -152,13 +183,16 @@ class Topics:
                 overrides[topic_field.name] = value
         return cls(**overrides)
 
+
 def encode_message(message: Dict) -> bytes:
     """JSON compacto: payloads pequenos (guia do Kafka)."""
 
     return json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
 
 class BusStats:
     """Contadores do laço do Kafka, resumidos no log a cada `interval_s`
@@ -228,6 +262,7 @@ class BusStats:
             )
         self._window_start = now
         self._reset()
+
 
 class KafkaBus:
     def __init__(

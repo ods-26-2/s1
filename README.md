@@ -229,7 +229,9 @@ código, porque o broker muda de lugar (já mudou da nuvem para a Jetson).
 | `S1_ZONES_VERSION` | sim | `artifact_version` desse ZONES (ex.: `zones-a3-1`) |
 | `S1_ZONES_ARTIFACT_ID` | não | `artifact_id` acompanhado em `ods.artifact.published` (padrão: a versão sem o `-N`) |
 | `S1_ZONES_SHA256` | não | confere o arquivo do ZONES na partida |
-| `S1_REGISTRY_DIR` | não | pasta do registro de artefatos, para carregar versões anunciadas |
+| `S1_REGISTRY_DIR` | não | pasta do registro de artefatos, para carregar versões anunciadas com `uri` `registry://` |
+| `S1_REGISTRY_URL` | não | endereço autorizado para baixar versões anunciadas com `uri` `http(s)://` (ex.: `http://IP_DO_A3:8502/zones/`); o S1 não baixa de nenhum outro |
+| `S1_STATE_DIR` | não | pasta onde o S1 guarda a última versão do ZONES aceita por anúncio; na partida, usa essa versão se for mais nova que a fixada |
 | `S1_CALIBRATION_FILE` | não | mensagens `ods.i3.calibration` aplicadas na partida |
 | `S1_KAFKA_GROUP_ID` | não | grupo de consumo (padrão: `S1-zonas-<artifact_id>`, um por aplicação) |
 | `S1_KAFKA_<CHAVE>` | não | qualquer chave do librdkafka: `_` vira `.`, `__` vira `_` (`S1_KAFKA_SECURITY_PROTOCOL`, `S1_KAFKA_SASL_USERNAME`...) |
@@ -262,7 +264,8 @@ para o `git pull` não mexer neles:
 | Arquivo na VM | Para quê |
 |---|---|
 | `~/zonas/zones_<app>.json` | O ZONES que cada aplicação entrega, com os bytes exatos (confira o SHA-256) |
-| `~/apps-s1.txt` | Uma linha por aplicação: `<app> <versão do ZONES>` (começa com `nuvem/apps-s1.exemplo.txt`) |
+| `~/apps-s1.txt` | Uma linha por aplicação: `<app> <versão do ZONES> [<endereço do registro HTTP>]` (começa com `nuvem/apps-s1.exemplo.txt`) |
+| `~/estado/<app>/` | A última versão do ZONES que o S1 baixou por anúncio (o próprio S1 grava) |
 | `~/kafka.env` | Credenciais do Kafka, se o TRA-1 passar a exigir (`S1_KAFKA_*`); hoje fica vazio |
 
 No dia a dia:
@@ -282,6 +285,39 @@ enquanto estava parado.
 Variáveis opcionais do `subir.sh`: `S1_BROKER` (padrão `34.66.235.91:9093`),
 `S1_HOME` (onde ficam os arquivos da VM, padrão a pasta pessoal),
 `S1_STATS_INTERVAL_S` e `DOCKER` (padrão `sudo docker`).
+
+#### Zonas novas sem reinstalar: registro HTTP da aplicação
+
+Enquanto o B5 não tiver registro de ZONES na nuvem, uma aplicação pode servir
+os próprios arquivos por HTTP. Ela grava cada versão (sem nunca sobrescrever),
+serve a pasta num endereço e anuncia em `ods.artifact.published` com a `uri`
+desse endereço, por exemplo `http://IP_DO_A3:8502/zones/zones-a3-5.json`, o
+`artifact_id` da instância (`zones-a3`) e o `hash_sha256` dos bytes do arquivo.
+Do lado do S1, basta autorizar o endereço uma vez:
+
+```bash
+bash nuvem/subir.sh a3 zones-a3-4 http://IP_DO_A3:8502/zones/
+```
+
+A partir daí, a cada anúncio da aplicação, o S1:
+
+1. só baixa se a `uri` estiver **dentro do endereço autorizado** (o broker não
+   tem autenticação; o S1 não baixa de qualquer endereço que um anúncio
+   indicar), com até 5 s e 1 MB por tentativa e duas tentativas;
+2. confere o `hash_sha256`; se não bater, recusa;
+3. agenda a versão nova, que **vale a partir da próxima sessão** do vídeo, e
+   guarda uma cópia em `~/estado/<app>/`;
+4. num reinício, sobe com a versão guardada se ela for mais nova que a de
+   `~/zonas/` (uma versão instalada à mão com número maior vence a guardada).
+
+Se o download falhar (aplicação fora do ar, hash errado, endereço não
+autorizado, ZONES inválido), o S1 registra `ZONES <versão> não aplicado
+(...): mantidas as zonas atuais` e continua com as zonas que já tinha. Como o
+`ods.artifact.published` guarda as mensagens só por algumas horas, um anúncio
+perdido com o S1 fora do ar é resolvido reenviando o anúncio. A rede precisa
+permitir que a VM do S1 alcance o endereço (no firewall da aplicação, libere
+a porta só para o IP externo do S1).
+
 
 **Cuidados:**
 
@@ -374,3 +410,45 @@ para os consumidores deduplicarem do lado deles.
   voltar, o S1 continua lendo de onde o grupo parou, mas começa sem ninguém
   nas zonas: quem estava dentro ganha uma nova entrada (depois da histerese),
   e o `dwell_s` da saída passa a contar a partir dela.
+
+## Já decidido com as outras equipes
+
+- **Tópicos e campo de horário (TRA-1):** os nomes da Especificação 1.0
+  (`ods.i2.tracks`, `ods.s1.*`...) e `captured_at`.
+- **Broker (TRA-1):** `172.18.4.56:9092` na Jetson, só na rede do DCOMP, sem
+  autenticação.
+- **Consumidores (VER-6 e MOD-2):** o S2 e o S5 consomem as três mensagens,
+  exatamente como nos schemas de `contracts/`; o `session_id` é UUID, como o
+  S2 exige.
+- **`count_by_class` (MOD-1):** só as classes da zona.
+- **Classes (MOD-1):** não há lista global; os nomes vêm do artefato MODEL de
+  cada aplicação (ex.: `pessoa`, `capacete`, `colete` no `app-epi`).
+- **ZONES do A4 (INV-1):** o A4 publica um ZONES da quadra, em `METERS`, com
+  as câmeras `cam0` e `cam1`.
+- **I2 (INV-1):** publica em `ods.i2.tracks`, a 30 quadros/s; o objeto que sai
+  do quadro e volta mantém o mesmo `track_id`.
+
+## Em aberto (para confirmar com as outras equipes)
+
+- **`LOST` do I2 (INV-1) — o mais importante:** hoje o I2 não publica o
+  rastro uma última vez com `state = LOST` (ofereceu publicar). Sem isso, um
+  objeto que sai de cena fica contado para sempre na zona e o `EXIT` nunca
+  sai; o S1 não consegue resolver isso sozinho.
+- **Formato real do I2 (INV-1):** no relatório de integração do TRA-2, a saída
+  do I2 ainda usa `ods.visao.identidade_atribuida`, e não `ods.i2.tracks`.
+  Até isso mudar, o S1 conectado ao broker não recebe nenhum rastro.
+- **Quadros vazios (INV-1):** o I2 só publica quando há rastro; a
+  especificação pede uma mensagem por quadro, mesmo com `tracks` vazio. Sem
+  isso, o S1 não publica a posição dos quadros vazios.
+- **Nomes de câmera e calibração (INV-1 e aplicações):** dependem das
+  câmeras na Jetson. O `zones_a3.json` usa `cam_frontal`, provisório; sem
+  calibração do I3, um ZONES em `METERS` (como o do A4) não encontra zonas.
+- **Tópicos no broker (TRA-1):** quem cria os tópicos na Jetson, e com
+  quantas partições.
+- **Áreas do A5 (VER-3):** declarar `classes: ["pessoa"]` em cada área (o
+  modelo também detecta capacete e colete) e, em `PIXELS`, um ZONES e uma
+  instância do S1 por câmera.
+- **Registro do B5 (MOD-1):** como uma `uri registry://<dono>/<tipo>/<versão>`
+  é resolvida. Até lá, o ZONES vem por caminho na build, com hash.
+- **A8 (VER-5 e Álvaro):** revisão da 6c para o A8 deixar de consumir o S1 e
+  de publicar ZONES. O código do S1 não muda nos dois casos.

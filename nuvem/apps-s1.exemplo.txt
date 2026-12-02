@@ -1,4 +1,6 @@
-# Uma linha por aplicação: "<app> <versão do ZONES>". O ZONES de cada uma fica
-# em ~/zonas/zones_<app>.json. Linhas com # são ignoradas.
+# Uma linha por aplicação: "<app> <versão do ZONES> [<endereço do registro HTTP>]".
+# O ZONES de cada uma fica em ~/zonas/zones_<app>.json. O endereço (opcional)
+# autoriza o S1 a baixar as versões que a aplicação anunciar, por exemplo
+# "a3 zones-a3-4 http://IP_DO_A3:8502/zones/". Linhas com # são ignoradas.
 # O nuvem/subir.sh copia este exemplo para ~/apps-s1.txt na primeira vez.
 a3 zones-a3-1
